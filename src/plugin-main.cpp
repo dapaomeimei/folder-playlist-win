@@ -4,7 +4,7 @@
 
 OBS_DECLARE_MODULE()
 
-#define PLUGIN_VERSION "0.4.1"
+#define PLUGIN_VERSION "0.5.0"
 
 bool obs_module_load(void)
 {

@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <deque>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
@@ -106,6 +107,10 @@ struct folder_playlist_source {
 	std::string next_path;
 	float next_age = 0.0f;
 	int next_warm_frames = 0;           // next_media 在离屏纹理已实际画出的帧数
+	bool next_seek_done = false;        // next_media 是否已完成起点定位（片头/随机百分比）
+	int64_t next_stop_at_ms = 0;        // next_media 计划切走游标（0=按原生 ENDED 切）
+	int64_t media_stop_at_ms = 0;       // 当前 media 计划切走游标（0=按原生 ENDED 切）
+	float seek_settle_sec = 0.0f;       // 起点跳转后的游标稳定保护计时
 	std::string loaded_path;
 	float since_load_sec = 0.0f;
 	float fade_progress = 1.0f;         // 1 = 无淡化
@@ -121,6 +126,9 @@ struct folder_playlist_source {
 	bool include_subfolders = false;
 	bool hw_decode = true;
 	int fade_ms = kDefaultFadeMs;
+	int skip_head_sec = 0;
+	int skip_tail_sec = 0;
+	int play_percent = 0;
 	InactiveMode inactive_mode = InactiveMode::StopAndRelease;
 	bool initialized = false;
 
@@ -182,6 +190,10 @@ void release_all_children(folder_playlist_source *s)
 	s->loaded_path.clear();
 	s->next_warm_frames = 0;
 	s->next_age = 0.0f;
+	s->next_seek_done = false;
+	s->next_stop_at_ms = 0;
+	s->media_stop_at_ms = 0;
+	s->seek_settle_sec = 0.0f;
 	s->fade_progress = 1.0f;
 	s->audio_media.store(nullptr, std::memory_order_release);
 }
@@ -197,6 +209,76 @@ obs_data_t *make_child_settings(const std::string &path, bool hw_decode, bool na
 	obs_data_set_bool(settings, "hw_decode", hw_decode);
 	obs_data_set_string(settings, "local_file", path.c_str());
 	return settings;
+}
+
+double rand_unit()
+{
+	static thread_local std::mt19937_64 rng(std::random_device{}());
+	return std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+}
+
+// 预热子源时长可用后执行起点定位（必须在 graphics 线程且持有 media_mutex 下调用）：
+//   play_percent > 0：随机起点播 play_percent% 时长（忽略跳过片头/片尾设置）
+//   play_percent == 0：按 skip_head_sec 跳过片头、skip_tail_sec 提前切走片尾
+// 定位完成后才允许晋升，确保淡入的第一帧已是定位后的画面。
+void apply_entry_seek_locked(folder_playlist_source *s)
+{
+	if (!s->next_media || s->next_seek_done)
+		return;
+	const int64_t dur_ms = obs_source_media_get_duration(s->next_media);
+	if (dur_ms <= 0)
+		return; // 媒体头信息尚未解析完成，下帧再试
+
+	int pct = 0, head_sec = 0, tail_sec = 0;
+	LoopMode loop_mode = LoopMode::ListLoop;
+	{
+		std::lock_guard<std::mutex> lock(s->mutex);
+		pct = s->play_percent;
+		head_sec = s->skip_head_sec;
+		tail_sec = s->skip_tail_sec;
+		loop_mode = s->loop_mode;
+	}
+
+	s->next_stop_at_ms = 0;
+	s->next_seek_done = true;
+
+	// 单曲循环走原生内部回卷，不启用列表截停/随机起点逻辑
+	if (loop_mode == LoopMode::SingleLoop)
+		return;
+
+	if (pct > 0) {
+		pct = std::max(1, std::min(100, pct));
+		const int64_t seg_ms = dur_ms * pct / 100;
+		if (dur_ms < 500 || seg_ms < 200) {
+			blog(LOG_INFO, "%s 随机片段模式：视频过短(%lldms)无法切分 %d%%，本条按完整播放", kTag, (long long)dur_ms, pct);
+			return;
+		}
+		const int64_t max_start_ms = dur_ms - seg_ms;
+		const int64_t start_ms = max_start_ms > 0 ? static_cast<int64_t>(rand_unit() * max_start_ms) : 0;
+		obs_source_media_set_time(s->next_media, start_ms);
+		s->next_stop_at_ms = start_ms + seg_ms;
+		blog(LOG_INFO, "%s 随机片段：时长 %lldms 只播 %d%%（%lldms），随机起点 %lldms -> 到 %lldms 切下一个（忽略片头片尾设置）",
+		     kTag, (long long)dur_ms, pct, (long long)seg_ms, (long long)start_ms, (long long)s->next_stop_at_ms);
+		return;
+	}
+
+	const int64_t head_ms = head_sec * 1000LL;
+	const int64_t tail_ms = tail_sec * 1000LL;
+	if (head_ms <= 0 && tail_ms <= 0)
+		return;
+
+	if (head_ms + tail_ms + 500 >= dur_ms) {
+		blog(LOG_INFO, "%s 跳过片头(%d秒)+片尾(%d秒)超过或接近视频总长(%lldms)，本视频自动忽略跳过",
+		     kTag, head_sec, tail_sec, (long long)dur_ms);
+		return;
+	}
+
+	if (head_ms > 0)
+		obs_source_media_set_time(s->next_media, head_ms);
+	if (tail_ms > 0)
+		s->next_stop_at_ms = dur_ms - tail_ms;
+	blog(LOG_INFO, "%s 片头片尾跳过：起点 %lldms，提前切走游标 %lldms",
+	     kTag, (long long)head_ms, (long long)s->next_stop_at_ms);
 }
 
 // 启动新子源预热（不触碰正在显示的 media）。调用方持有 media_mutex 且在 graphics 线程
@@ -229,6 +311,8 @@ void start_next_load_locked(folder_playlist_source *s)
 	s->next_path = path;
 	s->next_age = 0.0f;
 	s->next_warm_frames = 0;
+	s->next_seek_done = false;
+	s->next_stop_at_ms = 0;
 	s->since_load_sec = 0.0f; // 投递后立即清零，防止旧 media 的 ENDED 每帧重复触发
 
 	obs_source_add_active_child(s->source, child);
@@ -457,6 +541,9 @@ void folder_playlist_get_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "include_subfolders", false);
 	obs_data_set_default_bool(settings, "hw_decode", true);
 	obs_data_set_default_int(settings, "fade_ms", kDefaultFadeMs);
+	obs_data_set_default_int(settings, "skip_head_sec", 0);
+	obs_data_set_default_int(settings, "skip_tail_sec", 0);
+	obs_data_set_default_int(settings, "play_percent", 0);
 	obs_data_set_default_int(settings, "inactive_mode", static_cast<int>(InactiveMode::StopAndRelease));
 }
 
@@ -490,6 +577,11 @@ obs_properties_t *folder_playlist_get_properties(void *data)
 	obs_property_list_add_int(loop, "不循环（只播一轮就停止）", static_cast<long long>(LoopMode::NoLoop));
 
 	obs_properties_add_int(props, "fade_ms", "视频切换交叉淡化时长（毫秒，0=直接切）", 0, 1500, 50);
+	obs_properties_add_int(props, "skip_head_sec", "跳过片头（秒）", 0, 600, 1);
+	obs_properties_add_int(props, "skip_tail_sec", "跳过片尾（秒）", 0, 600, 1);
+	obs_properties_add_int(props, "play_percent", "随机播放百分比（%，0=关闭；如填50=随机起点只播50%时长）", 0, 100, 5);
+	obs_properties_add_text(props, "skip_pct_note", "提示：「随机播放百分比」大于 0 时，会忽略上面的跳过片头/片尾秒数。仅用于列表播放，单曲循环模式不生效。",
+				OBS_TEXT_INFO);
 	obs_properties_add_bool(props, "include_subfolders", "包含子文件夹");
 	obs_properties_add_bool(props, "hw_decode", "硬件解码（推荐，大幅降低 CPU/软解压力）");
 
@@ -545,6 +637,9 @@ void apply_settings(folder_playlist_source *s, obs_data_t *settings)
 		s->include_subfolders = recursive;
 		s->hw_decode = hw_decode;
 		s->fade_ms = fade_ms;
+		s->skip_head_sec = std::max(0, static_cast<int>(obs_data_get_int(settings, "skip_head_sec")));
+		s->skip_tail_sec = std::max(0, static_cast<int>(obs_data_get_int(settings, "skip_tail_sec")));
+		s->play_percent = std::max(0, std::min(100, static_cast<int>(obs_data_get_int(settings, "play_percent"))));
 		s->inactive_mode = inactive_mode;
 		s->initialized = true;
 	}
@@ -797,7 +892,8 @@ void folder_playlist_tick(void *data, float seconds)
 		// 3) 预热子源就绪检查：必须 base_width>0 且已在离屏实际画出 >=2 帧
 		if (s->next_media) {
 			s->next_age += seconds;
-			const bool tex_ready = obs_source_get_base_width(s->next_media) > 0 && s->next_warm_frames >= 2;
+			apply_entry_seek_locked(s);
+			const bool tex_ready = obs_source_get_base_width(s->next_media) > 0 && s->next_warm_frames >= 2 && s->next_seek_done;
 			const bool timed_out = s->next_age > kNextTimeoutSec;
 			const bool allowed = (s->inactive_mode == InactiveMode::KeepPlaying || is_source_active(s));
 
@@ -828,6 +924,10 @@ void folder_playlist_tick(void *data, float seconds)
 					s->next_path.clear();
 					s->next_age = 0.0f;
 					s->next_warm_frames = 0;
+					s->next_seek_done = false;
+					s->media_stop_at_ms = s->next_stop_at_ms;
+					s->next_stop_at_ms = 0;
+					s->seek_settle_sec = 0.0f;
 					s->since_load_sec = 0.0f;
 					s->auto_paused = false;
 
@@ -847,13 +947,23 @@ void folder_playlist_tick(void *data, float seconds)
 			}
 		}
 
-		if (s->media)
+		if (s->media) {
 			s->since_load_sec += seconds;
+			s->seek_settle_sec += seconds;
+		}
 
-		// 4) ENDED 自动切下一个（只在当前没有在预热新子源时触发）
+		// 到达片尾跳过/随机片段的截停游标也视为播完当前段（需等 seek 生效稳定后）
+		bool reached_cut = false;
+		if (s->media && s->media_stop_at_ms > 0 && s->seek_settle_sec >= 0.35f) {
+			const int64_t cur_ms = obs_source_media_get_time(s->media);
+			if (cur_ms >= s->media_stop_at_ms)
+				reached_cut = true;
+		}
+
+		// 4) ENDED 或到截停点自动切下一个（只在当前没有在预热新子源时触发）
 		if (s->media && !s->next_media && !s->auto_paused &&
 		    (s->inactive_mode == InactiveMode::KeepPlaying || is_source_active(s)) &&
-		    obs_source_media_get_state(s->media) == OBS_MEDIA_STATE_ENDED &&
+		    (obs_source_media_get_state(s->media) == OBS_MEDIA_STATE_ENDED || reached_cut) &&
 		    s->since_load_sec >= kOpenGraceSeconds) {
 			LoopMode loop_mode;
 			{
