@@ -1,0 +1,91 @@
+name: Build Windows DLL
+on:
+  workflow_dispatch:
+    inputs:
+      obs_version:
+        description: "Target OBS version (e.g. 33.0.3; major.minor must match target OBS)"
+        required: true
+        default: "33.0.3"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Download OBS headers and libobs.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $ver = "${{ inputs.obs_version }}"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\obs-src", "$env:RUNNER_TEMP\obs-bin" | Out-Null
+
+          # Source tarball (for libobs headers)
+          Invoke-WebRequest "https://codeload.github.com/obsproject/obs-studio/tar.gz/refs/tags/$ver" -OutFile "$env:RUNNER_TEMP\obs.tar.gz" -UseBasicParsing
+          tar.exe -xzf "$env:RUNNER_TEMP\obs.tar.gz" -C "$env:RUNNER_TEMP\obs-src" --strip-components=1
+
+          # Official Windows portable zip (for real libobs.dll of that exact version)
+          $rel = Invoke-RestMethod "https://api.github.com/repos/obsproject/obs-studio/releases/tags/$ver" -Headers @{ "User-Agent" = "pwsh" }
+          $asset = $rel.assets | Where-Object { $_.name -like "*Windows*x64*.zip" } | Select-Object -First 1
+          if (-not $asset) { throw "No Windows x64 zip asset found for OBS $ver" }
+          Invoke-WebRequest $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\obs-win.zip" -UseBasicParsing
+          Expand-Archive "$env:RUNNER_TEMP\obs-win.zip" -DestinationPath "$env:RUNNER_TEMP\obs-bin" -Force
+          $libobsDll = (Get-ChildItem "$env:RUNNER_TEMP\obs-bin" -Recurse -Filter "libobs.dll" | Select-Object -First 1).FullName
+          Write-Host "Using libobs.dll: $libobsDll"
+
+          # obsconfig.h
+          @"
+          #pragma once
+          #define OBS_DATA_PATH "../data/obs-studio"
+          #define OBS_PLUGIN_PATH "../obs-plugins"
+          #define OBS_PLUGIN_DESTINATION "obs-plugins"
+          #define OBS_RELEASE_CANDIDATE 0
+          #define OBS_BETA 0
+          "@ | Set-Content "$env:RUNNER_TEMP\obsconfig.h" -Encoding ascii
+
+          # Generate import library from libobs.dll exports
+          $work = "C:\obs-build-lib"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $exports = New-Object System.Collections.Generic.List[string]
+          foreach ($line in (dumpbin /exports $libobsDll)) {
+              if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)\s*$') {
+                  if ($Matches[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') { $exports.Add($Matches[1]) }
+              }
+          }
+          $def = @("LIBRARY libobs", "EXPORTS") + ($exports | Sort-Object -Unique)
+          [System.IO.File]::WriteAllLines("$work\libobs.def", $def)
+          lib.exe /nologo /def:$work\libobs.def /out:$work\libobs.lib /machine:x64
+
+          # Compile plugin
+          $inc = "$env:RUNNER_TEMP\obs-src\libobs"
+          cl.exe /nologo /std:c++17 /EHsc /utf-8 /O2 /MD /W3 `
+            /D NOMINMAX /D _CRT_SECURE_NO_WARNINGS /D WIN32_LEAN_AND_MEAN `
+            /I "$inc" /I "$env:RUNNER_TEMP" `
+            "$env:GITHUB_WORKSPACE\src\plugin-main.cpp" `
+            "$env:GITHUB_WORKSPACE\src\folder-playlist-source.cpp" `
+            "$env:GITHUB_WORKSPACE\src\playlist.cpp" `
+            "$work\libobs.lib" /Fe:"$work\folder-playlist.dll" /Fo:"$work\obj\\" /LD /link /IMPLIB:"$work\folder-playlist.lib"
+
+          # Package with user-plugin directory layout + install note
+          $pkg = "$work\pkg\folder-playlist\bin\64bit"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "$work\folder-playlist.dll" "$pkg\folder-playlist.dll"
+          @"
+          文件夹视频播放列表 (Windows x64, 针对 OBS $ver 编译)
+
+          安装方法（无需管理员权限）：
+          1. 完全关闭 OBS。
+          2. 把压缩包里的 folder-playlist 文件夹整个复制到：
+             %APPDATA%\obs-studio\plugins\
+             最终路径应为：%APPDATA%\obs-studio\plugins\folder-playlist\bin\64bit\folder-playlist.dll
+          3. 重新打开 OBS，在「来源 → +」中选择「文件夹视频播放列表」。
+          "@ | Set-Content "$work\pkg\安装说明.txt" -Encoding utf8
+          Compress-Archive -Path "$work\pkg\*" -DestinationPath "$env:GITHUB_WORKSPACE\folder-playlist-$ver-windows-x64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: folder-playlist-${{ inputs.obs_version }}-windows-x64
+          path: folder-playlist-${{ inputs.obs_version }}-windows-x64.zip
