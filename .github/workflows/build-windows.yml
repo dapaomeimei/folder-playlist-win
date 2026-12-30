@@ -30,12 +30,28 @@ jobs:
 
           # Official Windows portable zip (for real libobs.dll of that exact version)
           $rel = Invoke-RestMethod "https://api.github.com/repos/obsproject/obs-studio/releases/tags/$ver" -Headers @{ "User-Agent" = "pwsh" }
-          $asset = $rel.assets | Where-Object { $_.name -like "*Windows*x64*.zip" } | Select-Object -First 1
-          if (-not $asset) { throw "No Windows x64 zip asset found for OBS $ver" }
-          Invoke-WebRequest $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\obs-win.zip" -UseBasicParsing
-          Expand-Archive "$env:RUNNER_TEMP\obs-win.zip" -DestinationPath "$env:RUNNER_TEMP\obs-bin" -Force
-          $libobsDll = (Get-ChildItem "$env:RUNNER_TEMP\obs-bin" -Recurse -Filter "libobs.dll" | Select-Object -First 1).FullName
-          Write-Host "Using libobs.dll: $libobsDll"
+          Write-Host "Available assets: " (($rel.assets | ForEach-Object { $_.name }) -join ", ")
+          $asset = $rel.assets | Where-Object { $_.name -eq "OBS-Studio-$ver-Windows-x64.zip" } | Select-Object -First 1
+          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -like "*Windows*x64*.zip" -and $_.name -notlike "*Source*" } | Select-Object -First 1 }
+          $libobsDll = $null
+          if ($asset) {
+            Write-Host "Downloading zip asset: $($asset.name)"
+            Invoke-WebRequest $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\obs-win.zip" -UseBasicParsing
+            Expand-Archive "$env:RUNNER_TEMP\obs-win.zip" -DestinationPath "$env:RUNNER_TEMP\obs-bin" -Force
+            $found = Get-ChildItem "$env:RUNNER_TEMP\obs-bin" -Recurse -Filter "libobs.dll" -File | Select-Object -First 1
+            if ($found) { $libobsDll = $found.FullName }
+          }
+          if (-not $libobsDll) {
+            $exeAsset = $rel.assets | Where-Object { $_.name -like "*Windows*x64*Installer.exe" -or ($_.name -like "*Windows*Installer.exe" -and $_.name -notlike "*arm*") } | Select-Object -First 1
+            if (-not $exeAsset) { throw "Neither portable zip nor installer exe found for OBS $ver" }
+            Write-Host "Fallback to installer asset: $($exeAsset.name)"
+            Invoke-WebRequest $exeAsset.browser_download_url -OutFile "$env:RUNNER_TEMP\obs-inst.exe" -UseBasicParsing
+            7z.exe x "$env:RUNNER_TEMP\obs-inst.exe" -o"$env:RUNNER_TEMP\obs-inst-x" -y | Out-Null
+            $found2 = Get-ChildItem "$env:RUNNER_TEMP\obs-inst-x" -Recurse -Filter "libobs.dll" -File | Select-Object -First 1
+            if ($found2) { $libobsDll = $found2.FullName }
+          }
+          if (-not $libobsDll -or -not (Test-Path $libobsDll)) { throw "libobs.dll NOT FOUND in downloaded OBS package" }
+          Write-Host "Using libobs.dll: $libobsDll (size=$((Get-Item $libobsDll).Length))"
 
           # obsconfig.h
           @"
@@ -49,7 +65,7 @@ jobs:
 
           # Generate import library from libobs.dll exports
           $work = "C:\obs-build-lib"
-          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          New-Item -ItemType Directory -Force -Path "$work\obj" -Force | Out-Null
           $exports = New-Object System.Collections.Generic.List[string]
           foreach ($line in (dumpbin /exports $libobsDll)) {
               if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)\s*$') {
@@ -58,6 +74,8 @@ jobs:
           }
           $def = @("LIBRARY libobs", "EXPORTS") + ($exports | Sort-Object -Unique)
           [System.IO.File]::WriteAllLines("$work\libobs.def", $def)
+          if ($exports.Count -lt 50) { throw "Too few exports extracted ($($exports.Count)) from $libobsDll" }
+          Write-Host "Extracted exports count: $($exports.Count)"
           lib.exe /nologo /def:$work\libobs.def /out:$work\libobs.lib /machine:x64
 
           # Compile plugin
