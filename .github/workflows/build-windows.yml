@@ -38,7 +38,7 @@ jobs:
             Write-Host "Downloading zip asset: $($asset.name)"
             Invoke-WebRequest $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\obs-win.zip" -UseBasicParsing
             Expand-Archive "$env:RUNNER_TEMP\obs-win.zip" -DestinationPath "$env:RUNNER_TEMP\obs-bin" -Force
-            $found = Get-ChildItem "$env:RUNNER_TEMP\obs-bin" -Recurse -Filter "libobs.dll" -File | Select-Object -First 1
+            $found = (Get-ChildItem "$env:RUNNER_TEMP\obs-bin" -Recurse -Filter "obs.dll" -File | Select-Object -First 1); if (-not $found) { $found = Get-ChildItem "$env:RUNNER_TEMP\obs-bin" -Recurse -Filter "libobs.dll" -File | Select-Object -First 1 }
             if ($found) { $libobsDll = $found.FullName }
           }
           if (-not $libobsDll) {
@@ -47,10 +47,10 @@ jobs:
             Write-Host "Fallback to installer asset: $($exeAsset.name)"
             Invoke-WebRequest $exeAsset.browser_download_url -OutFile "$env:RUNNER_TEMP\obs-inst.exe" -UseBasicParsing
             7z.exe x "$env:RUNNER_TEMP\obs-inst.exe" -o"$env:RUNNER_TEMP\obs-inst-x" -y | Out-Null
-            $found2 = Get-ChildItem "$env:RUNNER_TEMP\obs-inst-x" -Recurse -Filter "libobs.dll" -File | Select-Object -First 1
+            $found2 = (Get-ChildItem "$env:RUNNER_TEMP\obs-inst-x" -Recurse -Filter "obs.dll" -File | Select-Object -First 1); if (-not $found2) { $found2 = Get-ChildItem "$env:RUNNER_TEMP\obs-inst-x" -Recurse -Filter "libobs.dll" -File | Select-Object -First 1 }
             if ($found2) { $libobsDll = $found2.FullName }
           }
-          if (-not $libobsDll -or -not (Test-Path $libobsDll)) { throw "libobs.dll NOT FOUND in downloaded OBS package" }
+          if (-not $libobsDll -or -not (Test-Path $libobsDll)) { throw "obs.dll / libobs.dll NOT FOUND in downloaded OBS package" }
           Write-Host "Using libobs.dll: $libobsDll (size=$((Get-Item $libobsDll).Length))"
 
           # obsconfig.h
@@ -72,7 +72,7 @@ jobs:
                   if ($Matches[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') { $exports.Add($Matches[1]) }
               }
           }
-          $def = @("LIBRARY libobs", "EXPORTS") + ($exports | Sort-Object -Unique)
+          $def = @("LIBRARY " + (Split-Path $libobsDll -Leaf), "EXPORTS") + ($exports | Sort-Object -Unique)
           [System.IO.File]::WriteAllLines("$work\libobs.def", $def)
           if ($exports.Count -lt 50) { throw "Too few exports extracted ($($exports.Count)) from $libobsDll" }
           Write-Host "Extracted exports count: $($exports.Count)"

@@ -20,7 +20,7 @@ function Write-Step($msg) {
 
 # 检查目录是否为合法的 OBS 安装目录（含 bin\64bit\libobs.dll）
 function Test-ObsDir($dir) {
-	return ($dir -and (Test-Path (Join-Path $dir "bin\64bit\libobs.dll")))
+	return ($dir -and ((Test-Path (Join-Path $dir "bin\64bit\obs.dll")) -or (Test-Path (Join-Path $dir "bin\64bit\libobs.dll"))))
 }
 
 # 1. 定位 OBS 安装目录
@@ -60,10 +60,11 @@ if (-not (Test-ObsDir $ObsDir)) {
 }
 
 if (-not (Test-ObsDir $ObsDir)) {
-	throw "所选目录不是有效的 OBS 安装目录（缺少 bin\64bit\libobs.dll）。请确认 OBS 已安装后重试。"
+	throw "所选目录不是有效的 OBS 安装目录（缺少 bin\64bit\obs.dll）。请确认 OBS 已安装后重试。"
 }
 $ObsDir = (Resolve-Path $ObsDir).Path
-$libobsDll = Join-Path $ObsDir "bin\64bit\libobs.dll"
+$libobsDll = Join-Path $ObsDir "bin\64bit\obs.dll"
+if (-not (Test-Path $libobsDll)) { $libobsDll = Join-Path $ObsDir "bin\64bit\libobs.dll" }
 $obsExe = Join-Path $ObsDir "bin\64bit\obs64.exe"
 
 # 2. 读取 OBS 精确版本号
@@ -164,7 +165,8 @@ if ($exports.Count -lt 50) {
 	throw "未能正确解析 libobs.dll 的导出函数（只识别到 $($exports.Count) 个），请检查 Visual Studio 环境。"
 }
 $defPath = Join-Path $workDir "libobs.def"
-$defLines = @("LIBRARY libobs") + @("EXPORTS") + ($exports | Sort-Object -Unique)
+$libNameOnly = Split-Path $libobsDll -Leaf
+$defLines = @("LIBRARY $libNameOnly") + @("EXPORTS") + ($exports | Sort-Object -Unique)
 [System.IO.File]::WriteAllLines($defPath, $defLines, (New-Object System.Text.ASCIIEncoding))
 
 $libPath = Join-Path $workDir "libobs.lib"
