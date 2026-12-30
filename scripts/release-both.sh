@@ -44,7 +44,13 @@ echo "==> 2) 推送源码并触发云端编译 Windows x64 版本"
 git push origin main
 ${GH_BIN} workflow run build-windows.yml --repo "${REPO}" --ref main -f obs_version="${OBS_VER}"
 sleep 12
-RUN_ID="$(${GH_BIN} api "repos/${REPO}/actions/runs?per_page=10" --jq '[.workflow_runs[] | select(.name == "Build Windows DLL")][0].databaseId')"
+RUN_ID=""
+for _ in $(seq 1 20); do
+  RUN_ID="$(${GH_BIN} run list --repo "${REPO}" --workflow build-windows.yml --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)"
+  if [ -n "${RUN_ID}" ] && [ "${RUN_ID}" != "null" ]; then break; fi
+  sleep 3
+done
+if [ -z "${RUN_ID}" ] || [ "${RUN_ID}" = "null" ]; then echo "未获取到 Windows 编译 run id" >&2; exit 1; fi
 echo "    Windows 编译 run id: ${RUN_ID}"
 START=$(date +%s)
 while true; do
