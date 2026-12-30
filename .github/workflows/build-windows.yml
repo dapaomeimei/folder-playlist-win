@@ -63,19 +63,51 @@ jobs:
           #define OBS_BETA 0
           "@ | Set-Content "$env:RUNNER_TEMP\obsconfig.h" -Encoding ascii
 
-          # Generate import library from libobs.dll exports
+          # Generate import library by parsing PE export directory directly (no dumpbin text parsing)
           $work = "C:\obs-build-lib"
           New-Item -ItemType Directory -Path "$work\obj" -Force | Out-Null
-          $exports = New-Object System.Collections.Generic.List[string]
-          foreach ($line in (dumpbin /exports $libobsDll)) {
-              if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)\s*$') {
-                  if ($Matches[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') { $exports.Add($Matches[1]) }
-              }
-          }
-          $def = @("LIBRARY " + (Split-Path $libobsDll -Leaf), "EXPORTS") + ($exports | Sort-Object -Unique)
-          [System.IO.File]::WriteAllLines("$work\libobs.def", $def)
-          if ($exports.Count -lt 50) { throw "Too few exports extracted ($($exports.Count)) from $libobsDll" }
-          Write-Host "Extracted exports count: $($exports.Count)"
+          @'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          out_def = sys.argv[2]
+          pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+          num_secs = struct.unpack_from("<H", data, pe_off + 6)[0]
+          opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+          opt_off = pe_off + 24
+          magic = struct.unpack_from("<H", data, opt_off)[0]
+          dd_off = opt_off + (112 if magic == 0x20B else 96)
+          exp_rva = struct.unpack_from("<I", data, dd_off)[0]
+          sec_off = opt_off + opt_size
+          secs = []
+          for k in range(num_secs):
+              vs, va, rawsz, rawoff = struct.unpack_from("<IIII", data, sec_off + k*40 + 8)
+              secs.append((va, max(vs, rawsz), rawoff))
+          def r2o(rva):
+              for va, sz, off in secs:
+                  if va <= rva < va + sz:
+                      return off + (rva - va)
+              return rva
+          eo = r2o(exp_rva)
+          vals = struct.unpack_from("<IIHHIIIIIII", data, eo)
+          n_names, a_names = vals[7], vals[9]
+          names = []
+          for k in range(n_names):
+              nr = struct.unpack_from("<I", data, r2o(a_names) + k*4)[0]
+              no = r2o(nr)
+              end = data.index(b"\x00", no)
+              nm = data[no:end].decode("ascii")
+              if nm.replace("_", "").isalnum():
+                  names.append(nm)
+          import os
+          libname = os.path.basename(sys.argv[1])
+          with open(out_def, "w", encoding="ascii") as f:
+              f.write("LIBRARY " + libname + "\nEXPORTS\n")
+              for nm in sorted(set(names)):
+                  f.write(nm + "\n")
+          print("Generated .def with", len(set(names)), "exports from", libname)
+          '@ | Set-Content -Path "$work\gen_def.py" -Encoding utf8
+          python "$work\gen_def.py" "$libobsDll" "$work\libobs.def"
+          if ($LASTEXITCODE -ne 0) { throw "gen_def.py failed" }
           lib.exe /nologo /def:$work\libobs.def /out:$work\libobs.lib /machine:x64
 
           # Compile plugin
